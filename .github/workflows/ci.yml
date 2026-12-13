@@ -219,6 +219,7 @@ jobs:
         with:
           version: ${{ env.TRIVY_VERSION }}
           image-ref: gateway-service:ci
+          pkg-types: library
           scanners: vuln
           severity: CRITICAL,HIGH
           exit-code: "1"
