@@ -155,14 +155,14 @@ public class SecurityConfig {
                 || Strings.CS.equals(path, GatewayConstants.PATH_AUTH_LOGOUT)
                 || Strings.CS.equals(path, GatewayConstants.PATH_AUTH_REFRESH)
                 || Strings.CS.startsWith(path, GatewayConstants.PATH_LEGAL_VERSION_CONTENT)
-                || Strings.CS.startsWith(path, GatewayConstants.PATH_CONSENT_GATE);
+                || Strings.CS.startsWith(path, GatewayConstants.PATH_CONSENT_GATE)
+                || Strings.CS.startsWith(path, "/api/v1/account/public/consents");
         return mustAccept && !allowed;
     }
 
     private static Mono<Void> rejectWithRedirectOrForbidden(final ServerWebExchange exchange, final String target) {
-        final HttpHeaders headers = exchange.getRequest().getHeaders();
         if (VigilisAuthenticationEntryPoint.isVigilisRequest(exchange.getRequest())
-                || wantsHtmlNavigation(headers)) {
+                || wantsHtmlNavigation(exchange)) {
             exchange.getResponse().setStatusCode(HttpStatus.FOUND);
             exchange.getResponse().getHeaders().setLocation(URI.create(target));
             return exchange.getResponse().setComplete();
@@ -170,8 +170,17 @@ public class SecurityConfig {
         exchange.getResponse().setStatusCode(HttpStatus.FORBIDDEN);
         return exchange.getResponse().setComplete();
     }
-    private static boolean wantsHtmlNavigation(final HttpHeaders headers) {
+
+    private static boolean wantsHtmlNavigation(final ServerWebExchange exchange) {
+        final HttpHeaders headers = exchange.getRequest().getHeaders();
+        final String path = exchange.getRequest().getPath().value();
+        if (Strings.CS.startsWith(path, GatewayConstants.API_PREFIX)) {
+            return false;
+        }
         final String fetchMode = headers.getFirst("Sec-Fetch-Mode");
+        if (Strings.CI.equals(fetchMode, "cors")) {
+            return false;
+        }
         if (Strings.CI.equals(fetchMode, "navigate")) {
             return true;
         }

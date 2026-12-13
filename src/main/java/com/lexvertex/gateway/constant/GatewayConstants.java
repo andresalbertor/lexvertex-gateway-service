@@ -117,6 +117,7 @@ public final class GatewayConstants {
             "/api/v1/auth/invitations/**",
             "/api/v1/auth/email/**",
             "/api/v1/account/public/consents/**",
+            "/api/v1/account/legal-documents/versions/*/content",
             "/.well-known/**",
             "/actuator/health",
             "/actuator/info",
