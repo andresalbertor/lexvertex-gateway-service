@@ -9,23 +9,227 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
+  actions: write
+  security-events: read
 
 concurrency:
   group: ci-${{ github.repository }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  TRIVY_VERSION: "v0.76.2"
+
+# develop (push / workflow_dispatch): 5 stages en serie.
+# PR / otras refs: solo Test (mínimo).
 jobs:
-  test:
+  gitleaks:
+    name: "1 · Gitleaks"
+    if: github.ref == 'refs/heads/develop' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # CLI (no gitleaks-action): evita 403 en PRs de Dependabot / tokens sin pull-requests.
+      - name: Run Gitleaks
+        run: |
+          set -euo pipefail
+          VER=8.24.3
+          curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v${VER}/gitleaks_${VER}_linux_x64.tar.gz" \
+            | sudo tar xz -C /usr/local/bin gitleaks
+          gitleaks detect --source=. --verbose --redact --exit-code=1
+
+  test:
+    name: "Test / SpotBugs"
+    needs: [gitleaks]
+    # Corre en PR (gitleaks skipped) y en develop tras gitleaks OK.
+    if: always() && (needs.gitleaks.result == 'success' || needs.gitleaks.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
           cache: gradle
       - name: Compile and test
+        env:
+          GITHUB_TOKEN: ${{ secrets.GH_PAT }}
+          GITHUB_ACTOR: ${{ github.actor }}
         run: |
           set -euo pipefail
           chmod +x ./gradlew
-          ./gradlew check --no-daemon --no-configuration-cache
+          ./gradlew check --no-daemon --no-configuration-cache --refresh-dependencies -PlexvertexCommonsVersion="${COMMONS_VERSION}"
+      - name: Upload SpotBugs and JaCoCo reports
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: spotbugs-jacoco-reports
+          path: |
+            build/reports/spotbugs/
+            build/reports/jacoco/
+          if-no-files-found: ignore
+
+  owasp:
+    name: "3 · OWASP deps / config"
+    needs: [test]
+    if: |
+      always() &&
+      needs.test.result == 'success' &&
+      github.ref == 'refs/heads/develop' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+      - name: BootJar
+        env:
+          GITHUB_TOKEN: ${{ secrets.GH_PAT }}
+          GITHUB_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew bootJar --no-daemon --no-configuration-cache -PlexvertexCommonsVersion="${COMMONS_VERSION}"
+          mkdir -p reports
+      # A06 — componentes vulnerables en el JAR (classpath embebido)
+      - name: Trivy filesystem (bootJar)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          scan-type: rootfs
+          scan-ref: build/libs
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          ignore-unfixed: true
+          format: sarif
+          output: reports/trivy-fs.sarif
+          # Sin esto, SARIF hace fallar el job por hallazgos LOW/NOTE (p. ej. DS-0026 HEALTHCHECK).
+          limit-severities-for-sarif: true
+      # A05 — misconfiguración IaC / Dockerfile
+      - name: Trivy config (Dockerfile)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          scan-type: config
+          scan-ref: .
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          format: sarif
+          output: reports/trivy-config.sarif
+          limit-severities-for-sarif: true
+      - name: Hadolint
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: error
+      - name: Upload OWASP / Trivy reports
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: owasp-trivy-reports
+          path: reports/
+          if-no-files-found: ignore
+
+  codeql:
+    name: "4 · CodeQL"
+    needs: [owasp]
+    if: |
+      always() &&
+      needs.owasp.result == 'success' &&
+      github.ref == 'refs/heads/develop' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: java-kotlin
+          build-mode: manual
+      - name: Compile for CodeQL
+        env:
+          GITHUB_TOKEN: ${{ secrets.GH_PAT }}
+          GITHUB_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          # clean + rerun-tasks: el extractor debe ver javac; UP-TO-DATE deja la DB vacía (exit 32).
+          ./gradlew clean compileJava --rerun-tasks --no-daemon --no-configuration-cache -PlexvertexCommonsVersion="${COMMONS_VERSION}"
+      # upload: never — repo privado sin Code scanning; SARIF queda como Artifact.
+      - uses: github/codeql-action/analyze@v4
+        with:
+          upload: never
+          output: codeql-results
+      - name: Upload CodeQL SARIF
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: codeql-sarif
+          path: codeql-results/
+          if-no-files-found: ignore
+
+  docker:
+    name: "5 · Docker / Trivy"
+    needs: [codeql]
+    if: |
+      always() &&
+      needs.codeql.result == 'success' &&
+      github.ref == 'refs/heads/develop' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+      - name: BootJar
+        env:
+          GITHUB_TOKEN: ${{ secrets.GH_PAT }}
+          GITHUB_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew bootJar --no-daemon --no-configuration-cache -PlexvertexCommonsVersion="${COMMONS_VERSION}"
+          mkdir -p reports
+      - uses: docker/setup-buildx-action@v4
+      - name: Build image (no push)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          push: false
+          load: true
+          tags: gateway-service:ci
+          cache-from: type=gha,scope=gateway-service-ci
+          cache-to: type=gha,mode=max,scope=gateway-service-ci
+      - name: Trivy vulnerability scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          image-ref: gateway-service:ci
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          ignore-unfixed: true
+          format: sarif
+          output: reports/trivy-image.sarif
+          limit-severities-for-sarif: true
+      - name: Upload image Trivy report
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: trivy-image-sarif
+          path: reports/trivy-image.sarif
+          if-no-files-found: ignore
